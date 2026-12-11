@@ -182,16 +182,19 @@ const isPaid = (ym,key) => !!(state.paid[ym] && state.paid[ym][key]);
 function setPaid(ym,key,val){ state.paid[ym] = state.paid[ym]||{}; if(val) state.paid[ym][key]=true; else delete state.paid[ym][key]; }
 const activeIn = (it,ym) => (!it.start || ym >= it.start) && (!it.end || ym <= it.end);
 
-// Schuld: restschuld aan het begin van maand ym (alleen afgevinkte termijnen tellen)
+// Schuld: restschuld aan het begin van maand ym.
+// Voorbije maanden tellen alleen als ze zijn afgevinkt; deze maand en later rekenen we alsof op tijd betaald.
 function debtBalanceBefore(d, ym){
-  let bal = Number(d.balance)||0; const r=(Number(d.rate)||0)/100/12;
+  let bal = Number(d.balance)||0; const r=(Number(d.rate)||0)/100/12; const now=thisYM();
   for(let m=d.start; m<ym && bal>0.005; m=addM(m,1)){
-    if(isPaid(m,'d:'+d.id)){ const int=bal*r; bal = bal + int - Math.min(Number(d.monthly)||0, bal+int); }
+    if(d.end && m > d.end) break;
+    if(m >= now || isPaid(m,'d:'+d.id)){ const int=bal*r; bal = bal + int - Math.min(Number(d.monthly)||0, bal+int); }
   }
   return Math.max(0,bal);
 }
 function debtPayment(d, ym){
   if(ym < d.start) return 0;
+  if(d.end && ym > d.end) return 0;
   const bal = debtBalanceBefore(d, ym); if(bal<=0.005) return 0;
   const int = bal*(Number(d.rate)||0)/100/12;
   return Math.min(Number(d.monthly)||0, bal+int);
@@ -202,11 +205,14 @@ function debtForecast(d){
   let from = now < d.start ? d.start : now;
   if(isPaid(now,'d:'+d.id) && from===now) from = addM(now,1);
   let bal = debtBalanceBefore(d, from); const r=(Number(d.rate)||0)/100/12; const pay=Number(d.monthly)||0;
-  if(bal<=0.005) return {bal:0, months:0, end:null, done:true};
-  if(pay <= bal*r) return {bal, months:Infinity, end:null, tooLow:true};
+  if(bal<=0.005 || (d.end && from > d.end)) return {bal:0, months:0, end:null, done:true};
   let n=0, interest=0;
-  while(bal>0.005 && n<1200){ const i=bal*r; interest+=i; bal = bal + i - Math.min(pay, bal+i); n++; }
-  return {bal:debtBalanceBefore(d, from), months:n, end:addM(from,n-1), interest};
+  if(pay > bal*r){ while(bal>0.005 && n<1200){ const i=bal*r; interest+=i; bal = bal + i - Math.min(pay, bal+i); n++; } }
+  else if(!d.end) return {bal, months:Infinity, end:null, tooLow:true};
+  else n=Infinity;
+  let end = n===Infinity ? null : addM(from,n-1);
+  if(d.end && (!end || d.end < end)){ end=d.end; let k=0; for(let m=from; m<=end; m=addM(m,1)) k++; n=k; }
+  return {bal:debtBalanceBefore(d, from), months:n, end, interest};
 }
 // Alimentatie: bedrag in maand ym, met jaarlijkse indexering per 1 januari
 function alimonyAmount(a, ym){
@@ -373,7 +379,8 @@ const SEGS = {
     {k:'balance',l:'Restschuld bij de eerste termijn hieronder (€)',t:'money'},
     {k:'monthly',l:'Aflossing per maand (€)',t:'money'},
     {k:'rate',l:'Rente per jaar (%, 0 als geen rente)',t:'pct'},
-    {k:'start',l:'Eerste termijn die u wilt bijhouden (maand)',t:'month',req:true}]},
+    {k:'start',l:'Eerste termijn die u wilt bijhouden (maand)',t:'month',req:true},
+    {k:'end',l:'Laatste termijn (maand, mag leeg)',t:'month'}]},
   alimentatie:{label:'Alimentatie', list:'alimony', title:'Alimentatie', fields:[
     {k:'name',l:'Voor wie',t:'text',ph:'bv. Kind 1'},
     {k:'amount',l:'Bedrag per maand (€)',t:'money'},
@@ -392,12 +399,12 @@ function renderVast(){
   arr.forEach(it=>{
     let sub='', amt='';
     if(vastSeg==='inkomsten'||vastSeg==='lasten'){
-      sub = `${FREQ[it.freq].l} ${money(it.amount)}${it.freq!=='maand'?` · per maand ${money(monthly(it))}`:''}${it.cat?' · '+esc(it.cat):''}${!activeIn(it,now)?' · <i>niet actief</i>':''}`;
+      sub = `${FREQ[it.freq].l} ${money(it.amount)}${it.freq!=='maand'?` · per maand ${money(monthly(it))}`:''}${it.cat?' · '+esc(it.cat):''}${it.end&&activeIn(it,now)?' · loopt tot '+ymLabel(it.end):''}${!activeIn(it,now)?' · <i>niet actief</i>':''}`;
       amt = money(monthly(it));
     } else if(vastSeg==='schulden'){
       const f=debtForecast(it);
       sub = f.done?'Afgelost 🎉': f.tooLow?'<span class="neg">Aflossing te laag: dekt de rente niet</span>':
-        `Nog ${f.months} termijnen · klaar in ${ymLabel(f.end)}`;
+        `Nog ${f.months} termijnen · laatste termijn: ${ymLabel(f.end)}`;
       amt = money(f.bal);
       if(Number(it.original)>0){ const p=Math.max(0,Math.min(100,(1-f.bal/it.original)*100));
         sub += `<div class="bar"><i style="width:${p}%"></i></div><span class="small">${Math.round(p)}% afgelost</span>`; }
@@ -416,7 +423,7 @@ function renderVast(){
   }
   if(vastSeg==='schulden' && arr.length){
     h += `<p class="muted small" style="text-align:center">Totale restschuld: <b>${money(arr.reduce((a,d)=>a+debtForecast(d).bal,0))}</b><br>
-      De restschuld daalt als u een termijn afvinkt bij Overzicht.</p>`;
+      Vink betaalde termijnen af bij Overzicht. Voor de komende maanden rekent de app alsof u op tijd betaalt.</p>`;
   }
   $('#main').innerHTML=h;
 }
@@ -517,7 +524,7 @@ function renderMeer(){
     <button class="btn sec full" style="margin-top:10px" onclick="$('#importFile').click()">Backup terugzetten</button></div>
   <div class="card"><h2>Alles wissen</h2><p class="small muted" style="margin-top:0">Wist alle gegevens van deze app op dit toestel.</p>
     <button class="btn danger full" onclick="wipeAll()">Alles wissen</button></div>
-  <p class="small muted" style="text-align:center">Mijn Budget · versie 1.0<br>Geen account, geen server: alles blijft op uw toestel.</p>`;
+  <p class="small muted" style="text-align:center">Mijn Budget · versie 1.1<br>Geen account, geen server: alles blijft op uw toestel.</p>`;
 }
 function saveBudgets(){
   const b={}; for(const el of document.querySelectorAll('[data-bcat]')){ const v=parseMoney(el.value); if(v>0) b[el.dataset.bcat]=r2(v); }

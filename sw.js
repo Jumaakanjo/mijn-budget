@@ -1,6 +1,6 @@
 // Mijn Budget – zorgt dat de app ook zonder internet opent.
 // Verhoog VERSIE bij elke nieuwe versie van de app.
-const VERSIE = 'mijn-budget-v1';
+const VERSIE = 'mijn-budget-v2';
 const BESTANDEN = ['./', 'index.html', 'manifest.json', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(VERSIE).then(c => c.addAll(BESTANDEN)).then(() => self.skipWaiting()));
