@@ -123,7 +123,7 @@ const FREQ = {
   jaar:     {l:'Per jaar',     f:1/12},
 };
 const CAT_OUT = ['Boodschappen','Vervoer','Kleding','Kinderen','Gezondheid','Huishouden','Vrije tijd','Cadeaus','Overig'];
-const CAT_IN  = ['Omzet / opdracht','Extra werk','Teruggave belasting','Toeslag (eenmalig)','Cadeau','Overig'];
+const CAT_IN  = ['Omzet / opdracht','Lening ontvangen (moet terug)','Extra werk','Teruggave belasting','Toeslag (eenmalig)','Cadeau','Overig'];
 const CAT_FIX = ['Wonen','Energie & water','Verzekeringen','Telefoon & internet','Abonnementen','Vervoer','Belastingen','Kinderen','Overig'];
 const MONTHS = ['januari','februari','maart','april','mei','juni','juli','augustus','september','oktober','november','december'];
 const MON_S  = ['jan','feb','mrt','apr','mei','jun','jul','aug','sep','okt','nov','dec'];
@@ -224,14 +224,26 @@ function alimonyAmount(a, ym){
 
 function monthTotals(ym){
   const tx = state.transactions.filter(t=>t.date.slice(0,7)===ym);
-  const fixedIn  = state.fixedIncome.filter(i=>activeIn(i,ym)).reduce((s,i)=>s+monthly(i),0);
-  const varIn    = tx.filter(t=>t.type==='in').reduce((s,t)=>s+t.amount,0);
+  const fixedIn  = state.fixedIncome.filter(i=>!i.loan&&activeIn(i,ym)).reduce((s,i)=>s+monthly(i),0);
+  const varIn    = tx.filter(t=>t.type==='in'&&!isLoanTx(t)).reduce((s,t)=>s+t.amount,0);
+  const loanIn   = state.fixedIncome.filter(i=>i.loan&&activeIn(i,ym)).reduce((s,i)=>s+monthly(i),0)
+                 + tx.filter(t=>t.type==='in'&&isLoanTx(t)).reduce((s,t)=>s+t.amount,0);
   const fixedOut = state.fixedCosts.filter(i=>activeIn(i,ym)).reduce((s,i)=>s+monthly(i),0);
   const debtOut  = state.debts.reduce((s,d)=>s+debtPayment(d,ym),0);
   const aliOut   = state.alimony.reduce((s,a)=>s+alimonyAmount(a,ym),0);
   const varOut   = tx.filter(t=>t.type==='out').reduce((s,t)=>s+t.amount,0);
-  const inc = fixedIn+varIn, out = fixedOut+debtOut+aliOut+varOut;
-  return {fixedIn,varIn,fixedOut,debtOut,aliOut,varOut,inc,out,net:inc-out,tx};
+  const inc = fixedIn+varIn+loanIn, out = fixedOut+debtOut+aliOut+varOut;
+  return {fixedIn,varIn,loanIn,fixedOut,debtOut,aliOut,varOut,inc,out,net:inc-out,netOwn:inc-loanIn-out,tx};
+}
+// Lening als inkomst (bv. Bbz-voorschot): telt als geld dat binnenkomt, maar moet terug
+const LOAN_CAT = 'Lening ontvangen (moet terug)';
+const isLoanTx = t => t.cat === LOAN_CAT;
+// Totaal ontvangen leningen t/m maand ym
+function loanReceivedUntil(ym){
+  let s=0;
+  state.fixedIncome.filter(i=>i.loan&&i.start).forEach(i=>{ for(let m=i.start; m<=ym && (!i.end||m<=i.end); m=addM(m,1)) s+=monthly(i); });
+  state.transactions.filter(t=>t.type==='in'&&isLoanTx(t)&&t.date.slice(0,7)<=ym).forEach(t=>s+=t.amount);
+  return s;
 }
 
 /* ============ Navigatie ============ */
@@ -259,9 +271,11 @@ function renderOverzicht(){
   }
   h += `<div class="card"><h2>${t.net>=0?'Over deze maand':'Tekort deze maand'}</h2>
     <div class="big ${t.net>=0?'pos':'neg'}">${money(t.net)}</div>
-    <div class="small muted">Inkomsten ${money(t.inc)} − uitgaven ${money(t.out)}</div></div>`;
+    <div class="small muted">Inkomsten ${money(t.inc)} − uitgaven ${money(t.out)}</div>
+    ${t.loanIn>0?`<div class="small" style="margin-top:6px">Zonder lening: <b class="${t.netOwn>=0?'pos':'neg'}">${money(t.netOwn)}</b></div>`:''}</div>`;
   h += `<div class="card"><h2>Inkomsten</h2>
-    ${line('Vaste inkomsten',t.fixedIn)}${line('Wisselende inkomsten',t.varIn)}${line('<b>Totaal</b>',t.inc,true)}</div>`;
+    ${line('Vaste inkomsten',t.fixedIn)}${line('Wisselende inkomsten',t.varIn)}
+    ${t.loanIn>0?line('Lening (moet terug)',t.loanIn):''}${line('<b>Totaal</b>',t.inc,true)}</div>`;
   h += `<div class="card"><h2>Uitgaven</h2>
     ${line('Vaste lasten',t.fixedOut)}${line('Schulden (aflossing)',t.debtOut)}${line('Alimentatie',t.aliOut)}
     ${line('Wisselende uitgaven',t.varOut)}${line('<b>Totaal</b>',t.out,true)}</div>`;
@@ -365,7 +379,8 @@ const SEGS = {
     {k:'amount',l:'Bedrag (€)',t:'money'},
     {k:'freq',l:'Hoe vaak',t:'freq'},
     {k:'start',l:'Vanaf maand (mag leeg)',t:'month'},
-    {k:'end',l:'Tot en met maand (mag leeg)',t:'month'}]},
+    {k:'end',l:'Tot en met maand (mag leeg)',t:'month'},
+    {k:'loan',l:'Dit is een lening (moet terugbetaald worden)',t:'bool'}]},
   lasten:{label:'Lasten', list:'fixedCosts', title:'Vaste last', fields:[
     {k:'name',l:'Omschrijving',t:'text',ph:'bv. Huur'},
     {k:'cat',l:'Soort',t:'select',o:CAT_FIX},
@@ -400,6 +415,7 @@ function renderVast(){
     let sub='', amt='';
     if(vastSeg==='inkomsten'||vastSeg==='lasten'){
       sub = `${FREQ[it.freq].l} ${money(it.amount)}${it.freq!=='maand'?` · per maand ${money(monthly(it))}`:''}${it.cat?' · '+esc(it.cat):''}${it.end&&activeIn(it,now)?' · loopt tot '+ymLabel(it.end):''}${!activeIn(it,now)?' · <i>niet actief</i>':''}`;
+      if(it.loan) sub = `<span style="color:var(--warn);font-weight:600">Lening · moet terug</span> · ` + sub;
       amt = money(monthly(it));
     } else if(vastSeg==='schulden'){
       const f=debtForecast(it);
@@ -421,6 +437,12 @@ function renderVast(){
   if(arr.length && (vastSeg==='inkomsten'||vastSeg==='lasten')){
     h += `<p class="muted small" style="text-align:center">Totaal per maand: <b>${money(arr.filter(i=>activeIn(i,now)).reduce((a,i)=>a+monthly(i),0))}</b></p>`;
   }
+  const leend = loanReceivedUntil(now);
+  if(leend>0 && (vastSeg==='inkomsten'||vastSeg==='schulden')){
+    h += `<div class="card" style="margin-top:12px"><h2>Ontvangen als lening</h2>
+      ${line('Totaal geleend t/m '+ymLabel(now), leend)}
+      <div class="small muted">Dit bedrag moet u later terugbetalen. Weet u hoe en wanneer? Voeg het dan toe bij Schulden.</div></div>`;
+  }
   if(vastSeg==='schulden' && arr.length){
     h += `<p class="muted small" style="text-align:center">Totale restschuld: <b>${money(arr.reduce((a,d)=>a+debtForecast(d).bal,0))}</b><br>
       Vink betaalde termijnen af bij Overzicht. Voor de komende maanden rekent de app alsof u op tijd betaalt.</p>`;
@@ -434,6 +456,7 @@ function fieldHTML(f,v){
   else if(f.t==='freq') inp=`<select id="${id}">${Object.entries(FREQ).map(([k,o])=>`<option value="${k}" ${k===(v||'maand')?'selected':''}>${o.l}</option>`).join('')}</select>`;
   else if(f.t==='select') inp=`<select id="${id}">${f.o.map(o=>`<option ${o===v?'selected':''}>${esc(o)}</option>`).join('')}</select>`;
   else if(f.t==='month') inp=`<input id="${id}" type="month" value="${v||''}">`;
+  else if(f.t==='bool') return `<label class="row" style="margin:0 0 12px"><input id="${id}" type="checkbox" ${v?'checked':''}><div class="grow">${f.l}</div></label>`;
   else if(f.t==='year') inp=`<input id="${id}" inputmode="numeric" value="${v||thisYM().slice(0,4)}">`;
   else inp=`<input id="${id}" value="${esc(v)}" placeholder="${esc(f.ph||'')}">`;
   return `<label class="f"><span>${f.l}</span>${inp}</label>`;
@@ -448,6 +471,7 @@ function editItem(id){
 function saveItem(id){
   const s=SEGS[vastSeg]; const o={};
   for(const f of s.fields){
+    if(f.t==='bool'){ o[f.k]=$('#fld_'+f.k).checked; continue; }
     const raw=$('#fld_'+f.k).value.trim();
     if(f.t==='money'||f.t==='pct'){
       if(raw===''){ if(f.opt||f.t==='pct'){ o[f.k]=0; continue; } return toast(`Vul in: ${f.l}`); }
@@ -456,6 +480,7 @@ function saveItem(id){
     else { if((f.k==='name'||f.req)&&!raw) return toast(`Vul in: ${f.l}`); o[f.k]=raw; }
   }
   if(o.end && o.start && o.end<o.start) return toast('Einddatum ligt vóór de startdatum');
+  if(o.loan && !o.start) return toast('Vul bij een lening "Vanaf maand" in');
   if(id) Object.assign(state[s.list].find(x=>x.id===id), o);
   else state[s.list].push({id:uid(),...o});
   save(); closeSheet(); render(); toast('Opgeslagen ✓');
@@ -474,9 +499,10 @@ function renderJaar(){
     <button class="iconbtn" onclick="viewYear++;render()" aria-label="Volgend jaar">›</button>`;
   const rows=[]; for(let m=1;m<=12;m++){ const ym=`${viewYear}-${pad(m)}`; rows.push({ym,m,...monthTotals(ym)}); }
   const sum=k=>rows.reduce((s,r)=>s+r[k],0);
-  const T={inc:sum('inc'),out:sum('out'),net:sum('net'),fixedIn:sum('fixedIn'),varIn:sum('varIn'),fixedOut:sum('fixedOut'),debtOut:sum('debtOut'),aliOut:sum('aliOut'),varOut:sum('varOut')};
+  const T={inc:sum('inc'),out:sum('out'),net:sum('net'),netOwn:sum('netOwn'),loanIn:sum('loanIn'),fixedIn:sum('fixedIn'),varIn:sum('varIn'),fixedOut:sum('fixedOut'),debtOut:sum('debtOut'),aliOut:sum('aliOut'),varOut:sum('varOut')};
   let h = `<div class="card"><h2>${T.net>=0?'Over dit jaar':'Tekort dit jaar'}</h2><div class="big ${T.net>=0?'pos':'neg'}">${money(T.net)}</div>
-    <div class="small muted">Gemiddeld per maand ${money(T.net/12)} · inclusief verwachte vaste posten</div></div>`;
+    <div class="small muted">Gemiddeld per maand ${money(T.net/12)} · inclusief verwachte vaste posten</div>
+    ${T.loanIn>0?`<div class="small" style="margin-top:6px">Zonder leningen: <b class="${T.netOwn>=0?'pos':'neg'}">${money(T.netOwn)}</b> · geleend dit jaar ${money(T.loanIn)}</div>`:''}</div>`;
   h += `<div class="card"><h2>Per maand</h2>${chartSVG(rows)}
     <div class="legend"><span><i style="background:var(--brand)"></i>Inkomsten</span><span><i style="background:var(--bad)"></i>Uitgaven</span></div></div>`;
   h += `<div class="card scrollx"><h2>Tabel</h2><table><tr><th>Maand</th><th>In</th><th>Uit</th><th>Saldo</th></tr>
@@ -484,6 +510,7 @@ function renderJaar(){
     <tr class="tot"><td>Totaal</td><td>${money(T.inc)}</td><td>${money(T.out)}</td><td class="${T.net<0?'neg':''}">${money(T.net)}</td></tr></table></div>`;
   h += `<div class="card"><h2>Jaartotalen</h2>
     ${line('Vaste inkomsten',T.fixedIn)}${line('Wisselende inkomsten',T.varIn)}
+    ${T.loanIn>0?line('Lening ontvangen (moet terug)',T.loanIn):''}
     ${line('Vaste lasten',T.fixedOut)}${line('Schulden (aflossing + rente)',T.debtOut)}${line('Alimentatie',T.aliOut)}${line('Wisselende uitgaven',T.varOut)}</div>`;
   // per categorie
   const byCat={}; state.transactions.filter(t=>t.type==='out'&&t.date.startsWith(viewYear+'-')).forEach(t=>byCat[t.cat]=(byCat[t.cat]||0)+t.amount);
@@ -524,7 +551,7 @@ function renderMeer(){
     <button class="btn sec full" style="margin-top:10px" onclick="$('#importFile').click()">Backup terugzetten</button></div>
   <div class="card"><h2>Alles wissen</h2><p class="small muted" style="margin-top:0">Wist alle gegevens van deze app op dit toestel.</p>
     <button class="btn danger full" onclick="wipeAll()">Alles wissen</button></div>
-  <p class="small muted" style="text-align:center">Mijn Budget · versie 1.1<br>Geen account, geen server: alles blijft op uw toestel.</p>`;
+  <p class="small muted" style="text-align:center">Mijn Budget · versie 1.2<br>Geen account, geen server: alles blijft op uw toestel.</p>`;
 }
 function saveBudgets(){
   const b={}; for(const el of document.querySelectorAll('[data-bcat]')){ const v=parseMoney(el.value); if(v>0) b[el.dataset.bcat]=r2(v); }
